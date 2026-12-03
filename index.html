@@ -2360,6 +2360,33 @@ function normDueDate(raw) {
   } catch { return ''; }
 }
 
+// ── Alma combined "Status & Process Type" column ─────────────────────────────
+// Alma now exports Status and Process type as ONE column. Split a combined value
+// into the two fields the app uses:
+//   "Item in place"            → stat 'Item in place',     proc ''
+//   "Item not in place - Loan" → stat 'Item not in place', proc 'Loan'
+//   "Loan" / "Lost" / ...      → stat 'Item not in place', proc 'Loan' / 'Lost' / ...
+const STATPROC_COLS = ['Status & Process Type','Status and Process Type','Status/Process Type','Status & Process type'];
+const KNOWN_PROC_TYPES = ['loan','lost','missing','lost and paid','claimed returned'];
+function splitAlmaStatProc(raw) {
+  const v = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!v) return { stat: '', proc: '' };
+  const m = v.match(/^(item\s+)?(not\s+)?in\s+place\b\s*[-–—:\/|,;(]*\s*(.*?)\)?\s*$/i);
+  let stat, proc;
+  if (m) { stat = m[2] ? 'Item not in place' : 'Item in place'; proc = (m[3] || '').trim(); }
+  else   { stat = 'Item not in place'; proc = v; }
+  if (/^on loan$/i.test(proc)) proc = 'Loan';
+  return { stat, proc };
+}
+// Read {stat, proc} from a row, whether the file has separate columns or the combined one
+function readStatProc(row, cols) {
+  if (cols._combined) return splitAlmaStatProc(row[cols.statproc]);
+  return {
+    stat: cols.status ? String(row[cols.status] || '').trim() : '',
+    proc: cols.proc   ? String(row[cols.proc]   || '').trim() : '',
+  };
+}
+
 function previewLISChanges(rows, cols) {
   // Quick pre-scan to count what will change — for confirmation dialog
   const barcodeMap = {};
@@ -2369,8 +2396,7 @@ function previewLISChanges(rows, cols) {
   rows.forEach(row => {
     const barcode = String(row[cols.barcode]||'').trim();
     if (!barcode) return;
-    const proc = String(row[cols.proc]||'').trim();
-    const stat = String(row[cols.status]||'').trim();
+    const { stat, proc } = readStatProc(row, cols);
     const existing = barcodeMap[barcode];
     if (existing) {
       if (proc !== existing.process_type) procChanges.push('c.' + existing.copy_num);
@@ -2421,6 +2447,7 @@ function handleLISFile(file) {
       due:           ['Due Date','due date','DueDate'],
       proc:          ['Process type','Process Type','process type','ProcessType'],
       library:       ['Library','library'],
+      statproc:      STATPROC_COLS,
       // New Alma format columns
       inv_number:    ['inventory_number','Inventory Number','InventoryNumber'],
       alt_call:      ['alternative_call_number','Alternative Call Number'],
@@ -2446,14 +2473,18 @@ function handleLISFile(file) {
     const sample = rows[0] || {};
     const cols = {};
     for (const [field, keys] of Object.entries(COL_MAP)) cols[field] = findCol(sample, keys);
+    // Use the combined Alma column unless the file has BOTH separate columns
+    cols._combined = !!cols.statproc && !(cols.status && cols.proc);
 
-    // SAFETY: Barcode, Status and Process type are all required. Without Status/Process
-    // every row reads as blank and the upload would wipe lis_status/process_type on
-    // every device (this happened once — all devices fell out of In Stock/Loans).
+    // SAFETY: Barcode plus status/process info are required. Without them every row
+    // reads as blank and the upload would wipe lis_status/process_type on every device
+    // (this happened in Nov 2026 when Alma merged the two columns into one).
     const missingCols = [];
     if (!cols.barcode) missingCols.push('Barcode');
-    if (!cols.status)  missingCols.push('Status');
-    if (!cols.proc)    missingCols.push('Process type');
+    if (!cols._combined) {
+      if (!cols.status) missingCols.push('Status (or "Status & Process Type")');
+      if (!cols.proc)   missingCols.push('Process type (or "Status & Process Type")');
+    }
     if (missingCols.length) {
       const found = Object.keys(sample).map(k => '"' + k + '"').join(', ') || '(none)';
       showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>Missing required column(s): <b>' +
@@ -2469,7 +2500,7 @@ function handleLISFile(file) {
         const h = bm[String(row[cols.barcode]||'').trim()];
         if (!h || !h.lis_status) return;
         haveStatus++;
-        if (!String(row[cols.status]||'').trim()) wouldBlank++;
+        if (!readStatProc(row, cols).stat) wouldBlank++;
       });
       if (haveStatus >= 10 && wouldBlank / haveStatus > 0.5) {
         showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>This file would erase the LIS status of ' +
@@ -2478,9 +2509,33 @@ function handleLISFile(file) {
       }
     }
 
+    // When using the combined column, show exactly how each value is being read
+    // so a wrong interpretation is caught BEFORE anything changes.
+    let statProcMsg = '';
+    if (cols._combined) {
+      const seen = {};
+      rows.forEach(row => {
+        if (!String(row[cols.barcode]||'').trim()) return;
+        const raw = String(row[cols.statproc]||'').trim() || '(blank)';
+        seen[raw] = (seen[raw] || 0) + 1;
+      });
+      statProcMsg = 'Reading "' + cols.statproc + '" as:\n' +
+        Object.entries(seen).sort((a,b) => b[1]-a[1]).map(([raw, n]) => {
+          const { stat, proc } = splitAlmaStatProc(raw === '(blank)' ? '' : raw);
+          const odd = proc && !KNOWN_PROC_TYPES.includes(proc.toLowerCase()) ? '  ← not Loan/Lost/Missing' : '';
+          return '  ' + raw + ' (' + n + ')  →  ' + (stat || 'BLANK') + (proc ? ' + ' + proc : '') + odd;
+        }).join('\n') + '\n\nIf any line looks wrong, click Cancel.\n\n';
+    }
+    // Columns that will be left unchanged because they're not in the file
+    const keptCols = [];
+    if (!cols.due)     keptCols.push('Due Date');
+    if (!cols.desc)    keptCols.push('Description');
+    if (!cols.library) keptCols.push('Library');
+    const keptMsg = keptCols.length ? 'ℹ️ Not in file — existing values kept: ' + keptCols.join(', ') + '\n\n' : '';
+
     // Preview what will change before committing
     const preview = previewLISChanges(rows, cols);
-    const previewMsg = '📋 LIS Upload Preview\n\n' +
+    const previewMsg = '📋 LIS Upload Preview\n\n' + statProcMsg + keptMsg +
       rows.length + ' rows found in file\n' +
       preview.willUpdate + ' existing device records will be updated\n' +
       preview.willAdd    + ' new devices will be added\n\n' +
@@ -2499,10 +2554,11 @@ function handleLISFile(file) {
       const barcode = String(row[cols.barcode]||'').trim();
       if (!barcode) return;
 
-      const desc = String(row[cols.desc]||'').trim();
-      const proc = String(row[cols.proc]||'').trim();
-      const stat = String(row[cols.status]||'').trim();
-      const due = normDueDate(row[cols.due]);
+      // A column missing from the file keeps the device's existing value (never blanks it)
+      const _ex  = barcodeMap[barcode];
+      const desc = cols.desc ? String(row[cols.desc]||'').trim() : ((_ex && _ex.description) || '');
+      const { stat, proc } = readStatProc(row, cols);
+      const due  = cols.due  ? normDueDate(row[cols.due]) : ((_ex && _ex.due_date) || '');
       const icn = String(row[cols.icn]||'').trim();
       const cn = String(row[cols.callnum]||'').trim();
       const lib = String(row[cols.library]||'').trim();
@@ -2599,8 +2655,8 @@ function handleLISFile(file) {
       const barcode = String(row[cols.barcode]||'').trim();
       if (!barcode) return;
       state.lastLISStatuses[barcode] = {
-        lis_status: String(row[cols.status]||'').trim(),
-        process_type: String(row[cols.proc]||'').trim(),
+        lis_status: readStatProc(row, cols).stat,
+        process_type: readStatProc(row, cols).proc,
       };
     });
 
@@ -2757,7 +2813,9 @@ function handleNewFile(file) {
       note3:      findCol(sample, ['internal_note_3','Internal Note 3']),
       copy_id:    findCol(sample, ['copy_id','Copy ID','CopyID']),
       alt_call:   findCol(sample, ['alternative_call_number','Alternative Call Number']),
+      statproc:   findCol(sample, STATPROC_COLS),
     };
+    cols._combined = !!cols.statproc && !(cols.status && cols.proc);
 
     if (!cols.barcode) { showResult('result-new', '❌ Could not find Barcode column.', 'error'); return; }
 
@@ -2775,8 +2833,7 @@ function handleNewFile(file) {
       const icn     = cols.icn     ? String(row[cols.icn]    ||'').trim() : '';
       const cn      = cols.callnum ? String(row[cols.callnum]||'').trim() : '';
       const desc    = cols.desc    ? String(row[cols.desc]   ||'').trim() : '';
-      const proc    = cols.proc    ? String(row[cols.proc]   ||'').trim() : '';
-      const stat    = cols.status  ? String(row[cols.status] ||'').trim() : '';
+      const { stat, proc } = readStatProc(row, cols);
       const due     = cols.due     ? normDueDate(row[cols.due]) : '';
       const lib     = cols.library ? String(row[cols.library]||'').trim() : '';
 

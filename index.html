@@ -2432,11 +2432,13 @@ function handleLISFile(file) {
     function findCol(row, keys) {
       // Exact match first
       for (const k of keys) if (k in row) return k;
-      // Trimmed lowercase fallback — handles Alma whitespace/casing variations
+      // Normalized fallback — handles Alma whitespace/casing/underscore variations
+      // ("Process type", "process_type", " PROCESS TYPE " all match)
+      const norm = s => String(s).trim().toLowerCase().replace(/[_\s]+/g, ' ');
       const normMap = {};
-      Object.keys(row).forEach(k => { normMap[k.trim().toLowerCase()] = k; });
+      Object.keys(row).forEach(k => { normMap[norm(k)] = k; });
       for (const k of keys) {
-        const found = normMap[k.trim().toLowerCase()];
+        const found = normMap[norm(k)];
         if (found) return found;
       }
       return null;
@@ -2445,7 +2447,36 @@ function handleLISFile(file) {
     const cols = {};
     for (const [field, keys] of Object.entries(COL_MAP)) cols[field] = findCol(sample, keys);
 
-    if (!cols.barcode) { showResult('result-lis', '❌ Could not find Barcode column. Check your file format.', 'error'); return; }
+    // SAFETY: Barcode, Status and Process type are all required. Without Status/Process
+    // every row reads as blank and the upload would wipe lis_status/process_type on
+    // every device (this happened once — all devices fell out of In Stock/Loans).
+    const missingCols = [];
+    if (!cols.barcode) missingCols.push('Barcode');
+    if (!cols.status)  missingCols.push('Status');
+    if (!cols.proc)    missingCols.push('Process type');
+    if (missingCols.length) {
+      const found = Object.keys(sample).map(k => '"' + k + '"').join(', ') || '(none)';
+      showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>Missing required column(s): <b>' +
+        missingCols.join(', ') + '</b><br><br>Columns found in this file: ' + found, 'error');
+      return;
+    }
+
+    // SAFETY: refuse if the file would blank out the status of most devices that currently have one
+    {
+      const bm = {}; state.hotspots.forEach(h => { bm[h.barcode] = h; });
+      let haveStatus = 0, wouldBlank = 0;
+      rows.forEach(row => {
+        const h = bm[String(row[cols.barcode]||'').trim()];
+        if (!h || !h.lis_status) return;
+        haveStatus++;
+        if (!String(row[cols.status]||'').trim()) wouldBlank++;
+      });
+      if (haveStatus >= 10 && wouldBlank / haveStatus > 0.5) {
+        showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>This file would erase the LIS status of ' +
+          wouldBlank + ' of ' + haveStatus + ' matched devices. The Status column appears to be empty. Check the export and try again.', 'error');
+        return;
+      }
+    }
 
     // Preview what will change before committing
     const preview = previewLISChanges(rows, cols);
@@ -4992,38 +5023,6 @@ document.getElementById('pw-overlay').innerHTML += `<div id="db-loading" style="
       saveState();
     }
   })();
-
-  // Recovery: devices wrongly set to Deactivated by the buggy startup auto-deact code.
-  // Signature: sub_status==='Deactivated' but mb_deactivated is not truthy.
-  // Real MB deactivations always set mb_deactivated=true explicitly.
-  // Also catches devices where on_mb_active is false (any falsy value incl. null/0/"false").
-  let _restoreFixed = 0;
-  const _deactSample = state.hotspots.filter(h => h.sub_status === 'Deactivated').slice(0,3);
-  console.log('Recovery scan — sample deactivated devices:', JSON.stringify(_deactSample.map(h => ({copy:h.copy_num, mb_deact:h.mb_deactivated, on_mb:h.on_mb_active, exp:h.exp_date}))));
-  state.hotspots.forEach(h => {
-    // A device is wrongly deactivated if:
-    // 1. It says Deactivated in sub_status
-    // 2. mb_deactivated is not true (undefined, null, false, missing)
-    if (h.sub_status === 'Deactivated' && !h.mb_deactivated) {
-      // Restore sub_status from exp_date — MB is sole source of truth
-      if (h.exp_date) {
-        try {
-          const _p = h.exp_date.split('-');
-          h.sub_status = new Date(parseInt(_p[0]), parseInt(_p[1])-1, parseInt(_p[2])) < TODAY ? 'Expired' : 'Active';
-        } catch { h.sub_status = 'Active'; }
-      } else {
-        h.sub_status = 'Unknown';
-      }
-      recalcTabs(h);
-      _restoreFixed++;
-    }
-  });
-  if (_restoreFixed > 0) {
-    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices — saving to Turso now');
-    _doSave(); // immediate save, not debounced
-  } else {
-    console.log('Recovery: no wrongly-deactivated devices found (all Deactivated devices have mb_deactivated=true)');
-  }
 
   // Run automatic daily check (90d overdue → Lost, expired subs)
   checkAutomaticChanges();

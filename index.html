@@ -4993,21 +4993,29 @@ document.getElementById('pw-overlay').innerHTML += `<div id="db-loading" style="
     }
   })();
 
-  // One-time fix: deactivate any device confirmed as not on MB active list
-  // (on_mb_active===false means MB upload ran but save failed before deactivation saved)
-  let _deactFixed = 0;
+  // Recovery: if a device has on_mb_active===true but mb_deactivated===true,
+  // the deactivation was applied incorrectly (startup auto-deact bug). Restore it.
+  let _restoreFixed = 0;
   state.hotspots.forEach(h => {
-    if (h.on_mb_active === false &&
-        h.sub_status !== 'Deactivated' && h.sub_status !== 'Blocked') {
-      h.sub_status    = 'Deactivated';
-      h.mb_deactivated = true;
-      recalcTabs(h);
-      _deactFixed++;
+    if (h.on_mb_active === true && h.mb_deactivated) {
+      h.mb_deactivated = false;
+      if (h.sub_status === 'Deactivated') {
+        // Restore sub_status from exp_date
+        if (h.exp_date) {
+          try {
+            const _p = h.exp_date.split('-');
+            h.sub_status = new Date(parseInt(_p[0]), parseInt(_p[1])-1, parseInt(_p[2])) < TODAY ? 'Expired' : 'Active';
+          } catch { h.sub_status = 'Active'; }
+        } else {
+          h.sub_status = 'Active';
+        }
+      }
+      _restoreFixed++;
     }
   });
-  if (_deactFixed > 0) {
-    console.log('Auto-corrected ' + _deactFixed + ' devices not on MB active list');
-    _patchMadeChanges = true; // trigger save
+  if (_restoreFixed > 0) {
+    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices (on_mb_active=true)');
+    _patchMadeChanges = true;
   }
 
   // Run automatic daily check (90d overdue → Lost, expired subs)

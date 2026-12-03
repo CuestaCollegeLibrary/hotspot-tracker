@@ -4993,16 +4993,18 @@ document.getElementById('pw-overlay').innerHTML += `<div id="db-loading" style="
     }
   })();
 
-  // Recovery: devices where on_mb_active===false but mb_deactivated is not set (undefined/null)
-  // were deactivated by the buggy startup auto-deact code, not by an actual MB deactivation report.
-  // Real MB deactivations always set mb_deactivated=true. These need to be restored.
+  // Recovery: devices wrongly set to Deactivated by the buggy startup auto-deact code.
+  // Signature: sub_status==='Deactivated' but mb_deactivated is not truthy.
+  // Real MB deactivations always set mb_deactivated=true explicitly.
+  // Also catches devices where on_mb_active is false (any falsy value incl. null/0/"false").
   let _restoreFixed = 0;
+  const _deactSample = state.hotspots.filter(h => h.sub_status === 'Deactivated').slice(0,3);
+  console.log('Recovery scan — sample deactivated devices:', JSON.stringify(_deactSample.map(h => ({copy:h.copy_num, mb_deact:h.mb_deactivated, on_mb:h.on_mb_active, exp:h.exp_date}))));
   state.hotspots.forEach(h => {
-    const wronglyDeactivated =
-      h.sub_status === 'Deactivated' &&
-      !h.mb_deactivated &&          // mb_deactivated is undefined or false — not a real deactivation
-      h.on_mb_active === false;     // was marked by the bad startup code
-    if (wronglyDeactivated) {
+    // A device is wrongly deactivated if:
+    // 1. It says Deactivated in sub_status
+    // 2. mb_deactivated is not true (undefined, null, false, missing)
+    if (h.sub_status === 'Deactivated' && !h.mb_deactivated) {
       // Restore sub_status from exp_date — MB is sole source of truth
       if (h.exp_date) {
         try {
@@ -5017,8 +5019,10 @@ document.getElementById('pw-overlay').innerHTML += `<div id="db-loading" style="
     }
   });
   if (_restoreFixed > 0) {
-    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices (startup bug recovery)');
-    _patchMadeChanges = true;
+    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices — saving to Turso now');
+    _doSave(); // immediate save, not debounced
+  } else {
+    console.log('Recovery: no wrongly-deactivated devices found (all Deactivated devices have mb_deactivated=true)');
   }
 
   // Run automatic daily check (90d overdue → Lost, expired subs)

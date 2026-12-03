@@ -4993,28 +4993,31 @@ document.getElementById('pw-overlay').innerHTML += `<div id="db-loading" style="
     }
   })();
 
-  // Recovery: if a device has on_mb_active===true but mb_deactivated===true,
-  // the deactivation was applied incorrectly (startup auto-deact bug). Restore it.
+  // Recovery: devices where on_mb_active===false but mb_deactivated is not set (undefined/null)
+  // were deactivated by the buggy startup auto-deact code, not by an actual MB deactivation report.
+  // Real MB deactivations always set mb_deactivated=true. These need to be restored.
   let _restoreFixed = 0;
   state.hotspots.forEach(h => {
-    if (h.on_mb_active === true && h.mb_deactivated) {
-      h.mb_deactivated = false;
-      if (h.sub_status === 'Deactivated') {
-        // Restore sub_status from exp_date
-        if (h.exp_date) {
-          try {
-            const _p = h.exp_date.split('-');
-            h.sub_status = new Date(parseInt(_p[0]), parseInt(_p[1])-1, parseInt(_p[2])) < TODAY ? 'Expired' : 'Active';
-          } catch { h.sub_status = 'Active'; }
-        } else {
-          h.sub_status = 'Active';
-        }
+    const wronglyDeactivated =
+      h.sub_status === 'Deactivated' &&
+      !h.mb_deactivated &&          // mb_deactivated is undefined or false — not a real deactivation
+      h.on_mb_active === false;     // was marked by the bad startup code
+    if (wronglyDeactivated) {
+      // Restore sub_status from exp_date — MB is sole source of truth
+      if (h.exp_date) {
+        try {
+          const _p = h.exp_date.split('-');
+          h.sub_status = new Date(parseInt(_p[0]), parseInt(_p[1])-1, parseInt(_p[2])) < TODAY ? 'Expired' : 'Active';
+        } catch { h.sub_status = 'Active'; }
+      } else {
+        h.sub_status = 'Unknown';
       }
+      recalcTabs(h);
       _restoreFixed++;
     }
   });
   if (_restoreFixed > 0) {
-    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices (on_mb_active=true)');
+    console.log('Restored ' + _restoreFixed + ' incorrectly deactivated devices (startup bug recovery)');
     _patchMadeChanges = true;
   }
 

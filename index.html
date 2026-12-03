@@ -2371,7 +2371,9 @@ const KNOWN_PROC_TYPES = ['loan','lost','missing','lost and paid','claimed retur
 function splitAlmaStatProc(raw) {
   const v = String(raw || '').trim().replace(/\s+/g, ' ');
   if (!v) return { stat: '', proc: '' };
-  const m = v.match(/^(item\s+)?(not\s+)?in\s+place\b\s*[-–—:\/|,;(]*\s*(.*?)\)?\s*$/i);
+  // Handles "Item in place", "Item not in place - Loan", and Alma's
+  // "Available" / "Not Available (Lost)" / "Unavailable (Loan)" wording.
+  const m = v.match(/^(item\s+)?(not\s+|un)?(?:in\s+place|available)\b\s*[-–—:\/|,;(]*\s*(.*?)\)?\s*$/i);
   let stat, proc;
   if (m) { stat = m[2] ? 'Item not in place' : 'Item in place'; proc = (m[3] || '').trim(); }
   else   { stat = 'Item not in place'; proc = v; }
@@ -2505,6 +2507,36 @@ function handleLISFile(file) {
       if (haveStatus >= 10 && wouldBlank / haveStatus > 0.5) {
         showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>This file would erase the LIS status of ' +
           wouldBlank + ' of ' + haveStatus + ' matched devices. The Status column appears to be empty. Check the export and try again.', 'error');
+        return;
+      }
+    }
+
+    // SAFETY: simulate the upload. If it would drop a large share of devices out of
+    // EVERY list (no In Stock / Loans / Overdue / Lost / Archived), something is being
+    // misread — stop before anything changes. Catches any future Alma format change.
+    {
+      const bm = {}; state.hotspots.forEach(h => { bm[h.barcode] = h; });
+      let visible = 0, vanish = 0; const badVals = {};
+      rows.forEach(row => {
+        const h = bm[String(row[cols.barcode]||'').trim()];
+        if (!h || !(h.tabs || []).length) return;
+        visible++;
+        const { stat, proc } = readStatProc(row, cols);
+        const sim = JSON.parse(JSON.stringify(h));
+        sim.lis_status = stat; sim.process_type = proc;
+        recalcTabs(sim);
+        if (!(sim.tabs || []).length) {
+          vanish++;
+          const raw = cols._combined ? String(row[cols.statproc]||'').trim() : (stat + ' / ' + proc);
+          badVals[raw || '(blank)'] = (badVals[raw || '(blank)'] || 0) + 1;
+        }
+      });
+      if (visible >= 10 && vanish / visible > 0.2) {
+        const list = Object.entries(badVals).sort((a,b) => b[1]-a[1]).slice(0, 10)
+          .map(([v, n]) => '"' + v + '" (' + n + ')').join(', ');
+        showResult('result-lis', '❌ Upload stopped — nothing was changed.<br>This file would remove ' + vanish + ' of ' + visible +
+          ' devices from every list, so the app is probably misreading it.<br><br>Values it could not place: ' + list +
+          '<br><br>Send these values to whoever maintains the app.', 'error');
         return;
       }
     }
